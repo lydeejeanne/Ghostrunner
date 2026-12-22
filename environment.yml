@@ -1,0 +1,16 @@
+name: ghostrunner
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python>=3.9
+  - sra-tools
+  - pigz
+  - spades
+  - bowtie2
+  - samtools
+  - metabat2
+  - checkm-genome
+  - prodigal
+  - hmmer
+  - pplacer
