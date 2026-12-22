@@ -6,6 +6,7 @@ import csv
 import gzip
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -73,6 +74,7 @@ class PipelineConfig:
     out: Path
     scratch: Path
     checkm_data: Path | None = None
+    reference: Path | None = None
     threads: int = 8
     min_free_gb: float = 10.0
     max_prefetch_size: str = "100G"
@@ -106,6 +108,7 @@ class ReportRow:
     contig_count: int = 0
     assembly_bp: int = 0
     bin_count: int = 0
+    host_aligned_pct: str = ""
     failure_reason: str = ""
 
     def as_row(self) -> dict[str, str | int]:
@@ -130,6 +133,7 @@ class ReportRow:
             "contig_count": self.contig_count,
             "assembly_bp": self.assembly_bp,
             "bin_count": self.bin_count,
+            "host_aligned_pct": self.host_aligned_pct,
             "failure_reason": self.failure_reason,
         }
 
@@ -159,6 +163,47 @@ class CommandRunner:
             bowtie_code = bowtie.wait()
         if bowtie_code != 0 or sort.returncode != 0:
             raise subprocess.CalledProcessError(bowtie_code or sort.returncode, rendered)
+
+    def run_pipeline(self, cmds: Sequence[Sequence[str]], first_stderr: Path | None = None) -> None:
+        """Run cmds[0] | cmds[1] | ... and fail if ANY stage fails.
+
+        first_stderr: optional file that receives the first command's stderr
+        (used to capture bowtie2's alignment summary).
+        """
+        rendered = " | ".join(" ".join(str(part) for part in cmd) for cmd in cmds)
+        self.logger.info("RUN %s", rendered)
+        if self.dry_run:
+            return
+        procs: list[subprocess.Popen] = []
+        err_handle = first_stderr.open("w") if first_stderr else None
+        try:
+            prev: subprocess.Popen | None = None
+            for i, cmd in enumerate(cmds):
+                last = i == len(cmds) - 1
+                proc = subprocess.Popen(
+                    list(cmd),
+                    stdin=prev.stdout if prev else None,
+                    stdout=None if last else subprocess.PIPE,
+                    stderr=err_handle if i == 0 else None,
+                    env=self.env,
+                )
+                if prev and prev.stdout:
+                    prev.stdout.close()  # let upstream get SIGPIPE if downstream dies
+                procs.append(proc)
+                prev = proc
+            codes = [proc.wait() for proc in procs]
+        except BaseException:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            raise
+        finally:
+            if err_handle:
+                err_handle.close()
+        failed = next((code for code in codes if code != 0), 0)
+        if failed:
+            raise subprocess.CalledProcessError(failed, rendered)
 
 
 def parse_srr_list(path: Path) -> list[str]:
@@ -267,6 +312,10 @@ def validate_environment(config: PipelineConfig) -> None:
         raise PipelineError(f"SRR list not found: {config.srr_list}")
     if config.checkm_data and not config.checkm_data.exists():
         raise PipelineError(f"CheckM data directory not found: {config.checkm_data}")
+    if config.reference and not config.reference.is_file() and bowtie2_index_file(config.reference) is None:
+        raise PipelineError(
+            f"Reference not found: {config.reference} (give a FASTA file or a complete bowtie2 index prefix)"
+        )
     if config.threads < 1:
         raise PipelineError("--threads must be at least 1")
     if config.dry_run and not config.preflight_only:
@@ -313,6 +362,15 @@ def validate_environment(config: PipelineConfig) -> None:
     if errors:
         raise PipelineError("Preflight failed:\n  - " + "\n  - ".join(errors))
     logger.info("Preflight checks passed")
+
+
+def bowtie2_index_file(prefix: Path) -> Path | None:
+    """Return a file proving `prefix` is a COMPLETE bowtie2 index (rev.2 is written last), else None."""
+    for suffix in (".rev.2.bt2", ".rev.2.bt2l"):
+        candidate = Path(str(prefix) + suffix)
+        if candidate.exists():
+            return candidate
+    return None
 
 
 def ensure_free_space(path: Path, min_free_gb: float) -> None:
@@ -365,6 +423,7 @@ def load_report_rows(path: Path) -> list[ReportRow]:
                     contig_count=int(row.get("contig_count") or 0),
                     assembly_bp=int(row.get("assembly_bp") or 0),
                     bin_count=int(row.get("bin_count") or 0),
+                    host_aligned_pct=row.get("host_aligned_pct", ""),
                     failure_reason=row.get("failure_reason", ""),
                 )
             )
@@ -411,6 +470,22 @@ def fasta_stats(path: Path) -> tuple[int, int]:
             else:
                 bases += len(line.strip())
     return contigs, bases
+
+
+def gz_has_reads(path: Path) -> bool:
+    """True if the gzipped FASTQ contains at least one byte of data (an empty .gz is still ~20 bytes)."""
+    with gzip.open(path, "rb") as handle:
+        return bool(handle.read(1))
+
+
+def parse_bowtie2_alignment_rate(log_path: Path) -> str:
+    """Pull 'NN.NN' out of bowtie2's '... overall alignment rate' summary line."""
+    if not log_path.exists():
+        return ""
+    match = re.search(r"([\d.]+)% overall alignment rate", log_path.read_text(errors="replace"))
+    return match.group(1) if match else ""
+
+
 def normalize_header(value: str) -> str:
     return " ".join(value.strip().lower().replace("_", " ").split())
 
@@ -452,11 +527,32 @@ class Pipeline:
     def __init__(self, config: PipelineConfig):
         self.config = config
         self.report_path = config.out / "report.tsv"
+        self.host_index: Path | None = None
+
+    def prepare_host_index(self) -> None:
+        """Resolve --reference to a bowtie2 index prefix, building it once from a FASTA if needed."""
+        ref = self.config.reference
+        if ref is None:
+            return
+        if not ref.is_file():  # not a FASTA, so validate_environment confirmed it is an index prefix
+            self.host_index = ref
+            return
+        prefix = self.config.out / "host_index" / ref.name
+        built = bowtie2_index_file(prefix)
+        if built is not None and built.stat().st_mtime >= ref.stat().st_mtime:
+            self.host_index = prefix
+            return
+        logger = preflight_logger()
+        runner = CommandRunner(dry_run=self.config.dry_run, logger=logger, env=build_env(self.config))
+        prefix.parent.mkdir(parents=True, exist_ok=True)
+        runner.run(["bowtie2-build", "--threads", str(self.config.threads), str(ref), str(prefix)])
+        self.host_index = prefix
 
     def run(self) -> list[ReportRow]:
         validate_environment(self.config)
         self.config.out.mkdir(parents=True, exist_ok=True)
         self.config.scratch.mkdir(parents=True, exist_ok=True)
+        self.prepare_host_index()
         accessions = parse_srr_list(self.config.srr_list)
         if not accessions:
             raise PipelineError("SRR list contains no accessions")
@@ -495,6 +591,10 @@ class Pipeline:
             else:
                 r1, r2, all_fastqs = detect_fastqs(run_scratch / "fastq")
             validate_fastqs(all_fastqs, require_existing=not self.config.dry_run)
+            host_pct = ""
+            if self.host_index is not None:
+                r1, r2, all_fastqs, host_pct = self.remove_host_reads(srr, run_scratch, runner, r1, r2, all_fastqs)
+                validate_fastqs(all_fastqs, require_existing=not self.config.dry_run)
             contigs = self.assemble(run_scratch, runner, r1, r2, all_fastqs)
             if self.config.dry_run:
                 contig_count, assembly_bp = 0, 0
@@ -502,6 +602,7 @@ class Pipeline:
                 contig_count, assembly_bp = fasta_stats(contigs)
             depth = self.depth(run_scratch, runner, contigs, r1, r2, all_fastqs)
             remove_path(run_scratch / "fastq")
+            remove_path(run_scratch / "fastq_nohost")
             bin_paths = self.bin_contigs(srr, run_scratch, runner, contigs, depth)
             rows = self.run_checkm_and_keep_bins(
                 srr=srr,
@@ -515,6 +616,8 @@ class Pipeline:
             remove_path(run_scratch / "spades")
             remove_path(run_scratch / "contig_index")
             remove_path(run_scratch / "depth.txt")
+            for row in rows:
+                row.host_aligned_pct = host_pct
             return rows
         except Exception:
             logger.exception("SRR failed")
@@ -559,6 +662,58 @@ class Pipeline:
         remove_path(sra_dir)
         remove_path(tmp_dir)
         return [Path(str(path) + ".gz") for path in fastqs]
+
+    def remove_host_reads(
+        self,
+        srr: str,
+        run_scratch: Path,
+        runner: CommandRunner,
+        r1: Path | None,
+        r2: Path | None,
+        all_fastqs: list[Path],
+    ) -> tuple[Path | None, Path | None, list[Path], str]:
+        """Align reads to the reference and keep only reads that did NOT align.
+
+        Paired-end: a pair is kept only if BOTH mates are unmapped (samtools flag 12), so a pair is
+        dropped when either mate hits the reference. bowtie2 emits mates adjacently, which is what
+        `samtools fastq` needs, so no name-sort is required.
+        Returns (r1, r2, all_fastqs, host alignment rate in percent) for the filtered reads.
+        """
+        assert self.host_index is not None
+        out_dir = run_scratch / "fastq_nohost"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        log_path = run_scratch / "host_bowtie2.log"
+        threads = str(self.config.threads)
+        bowtie_cmd = ["bowtie2", "-x", str(self.host_index), "-p", threads, "--very-sensitive"]
+        if r1 and r2:
+            out1 = out_dir / f"{srr}_1.fastq.gz"
+            out2 = out_dir / f"{srr}_2.fastq.gz"
+            bowtie_cmd.extend(["-1", str(r1), "-2", str(r2)])
+            view_cmd = ["samtools", "view", "-u", "-f", "12", "-@", threads, "-"]
+            fastq_cmd = [
+                "samtools", "fastq", "-@", threads,
+                "-1", str(out1), "-2", str(out2),
+                "-0", "/dev/null", "-s", "/dev/null", "-",
+            ]
+            new_r1, new_r2, new_all = out1, out2, [out1, out2]
+        elif all_fastqs:
+            out_se = out_dir / f"{srr}.fastq.gz"
+            bowtie_cmd.extend(["-U", str(all_fastqs[0])])
+            view_cmd = ["samtools", "view", "-u", "-f", "4", "-@", threads, "-"]
+            fastq_cmd = ["samtools", "fastq", "-@", threads, "-0", str(out_se), "-s", "/dev/null", "-"]
+            new_r1, new_r2, new_all = None, None, [out_se]
+        else:
+            raise PipelineError("Cannot remove host reads without FASTQ inputs")
+        runner.run_pipeline([bowtie_cmd, view_cmd, fastq_cmd], first_stderr=log_path)
+        if self.config.dry_run:
+            return new_r1, new_r2, new_all, ""
+        runner.logger.info("host-removal bowtie2 summary:\n%s", log_path.read_text(errors="replace").strip())
+        pct = parse_bowtie2_alignment_rate(log_path)
+        validate_fastqs(new_all)
+        if not all(gz_has_reads(path) for path in new_all):
+            raise PipelineError(f"All reads aligned to the reference ({pct or '?'}%); nothing left to assemble")
+        remove_path(run_scratch / "fastq")  # raw reads no longer needed; frees disk before assembly
+        return new_r1, new_r2, new_all, pct
 
     def assemble(
         self,
@@ -722,6 +877,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", required=True, type=Path, help="Output directory")
     parser.add_argument("--scratch", required=True, type=Path, help="Scratch directory for bulky intermediates")
     parser.add_argument("--checkm-data", type=Path, help="Optional CheckM data directory; sets CHECKM_DATA_PATH")
+    parser.add_argument(
+        "--reference",
+        type=Path,
+        help="OPTIONAL. Reference genome to remove before assembly: a FASTA (index built once under OUT/host_index) "
+        "or an existing bowtie2 index prefix. Reads that align are discarded; the rest are assembled. "
+        "If omitted, all reads are assembled and no removal step runs.",
+    )
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--min-free-gb", type=float, default=10.0)
     parser.add_argument("--max-prefetch-size", default="100G")
@@ -750,6 +912,7 @@ def main(argv: list[str] | None = None) -> int:
         out=args.out,
         scratch=args.scratch,
         checkm_data=args.checkm_data,
+        reference=args.reference,
         threads=args.threads,
         min_free_gb=args.min_free_gb,
         max_prefetch_size=args.max_prefetch_size,
